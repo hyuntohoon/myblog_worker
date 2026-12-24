@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import uuid
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -84,7 +85,7 @@ class _FakeSession:
             pending = s.pending_after.pop(0) if s.pending_after else False
             return _Result([_Row(pending=pending)])
 
-        if "SET spotify_added_at" in sql:
+        if "SET spotify_added_at = v.added_at" in sql:
             for aid, ts in zip(p["ids"], p["ts"]):
                 s.added_at[aid] = ts
             return _Result()
@@ -109,8 +110,19 @@ class _FakeSession:
             rows = [_Row(id=aid, spotify_id=s.album_sid.get(aid)) for aid in ids if aid in s.album_sid]
             return _Result(rows)
 
-        if "SELECT album_id, source FROM spotify_library_albums" in sql:
-            return _Result([_Row(album_id=aid, source=row["source"]) for aid, row in s.side.items()])
+        if "SELECT album_id, source, in_bucket, in_spotify, spotify_added_at FROM spotify_library_albums" in sql:
+            return _Result([
+                _Row(
+                    album_id=aid, source=row["source"], in_bucket=row["in_bucket"], in_spotify=row["in_spotify"],
+                    spotify_added_at=datetime.fromisoformat(s.added_at[aid]) if aid in s.added_at else None,
+                )
+                for aid, row in s.side.items()
+            ])
+
+        if "SET spotify_added_at = NULL" in sql:
+            for aid in p["ids"]:
+                s.added_at.pop(aid, None)
+            return _Result()
 
         if "MAX(position)" in sql:
             positions = [it["position"] for it in s.items if it["bucket_id"] == p["bid"]]
@@ -217,16 +229,30 @@ class _FakeSpotify:
 
     def __init__(self, saved: Optional[List[str]] = None, contains: Optional[Dict[str, bool]] = None):
         self._saved = list(saved or [])
+        # Spotify stamps every save with its own time; an unsave + save is a new one.
+        self._clock = 0
+        self._times: Dict[str, str] = {}
+        for sid in self._saved:
+            self._stamp(sid)
         self._contains = contains or {}
         self.saved_calls: List[List[str]] = []
         self.removed_calls: List[List[str]] = []
         self.contains_calls: List[List[str]] = []
 
+    def _stamp(self, sid):
+        self._clock += 1
+        self._times[sid] = f"2026-10-{self._clock:02d}T00:00:00Z"
+
     def get_saved_albums(self):
         return [
-            {"id": sid, "name": f"Album {sid}", "_added_at": f"2026-10-{i + 1:02d}T00:00:00Z"}
-            for i, sid in enumerate(self._saved)
+            {"id": sid, "name": f"Album {sid}", "_added_at": self._times[sid]}
+            for sid in self._saved
         ]
+
+    def owner_saves(self, sid):
+        """The owner taps save in the Spotify app — not one of our calls."""
+        self._saved.append(sid)
+        self._stamp(sid)
 
     def check_saved_albums(self, spotify_ids):
         self.contains_calls.append(list(spotify_ids))
@@ -237,6 +263,7 @@ class _FakeSpotify:
         for sid in spotify_ids:
             if sid not in self._saved:
                 self._saved.append(sid)
+                self._stamp(sid)
 
     def remove_albums(self, spotify_ids):
         self.removed_calls.append(list(spotify_ids))
@@ -357,6 +384,143 @@ def test_remove_myblog_added_album_pulled_out_of_bucket():
 
 
 # ── PULL diff ────────────────────────────────────────────────────────────────────
+
+def _added_by_myblog(*, seen_in_list=True):
+    """An album put in the bucket on the site, which MyBlog then saved to Spotify."""
+    store = _FakeStore()
+    store.bucket_id = uuid.uuid4()
+    aid = store.add_album("m1")
+    store.add_bucket_item(aid)
+    client = _FakeSpotify(saved=[], contains={"m1": False})
+    _sync(store, client)
+    if seen_in_list:
+        _sync(store, client)
+    return store, client, aid
+
+
+def _sync(store, client):
+    return run_library_sync(_session_factory(store), client, writes_enabled=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("seen_in_list", [True, False])
+def test_an_album_the_owner_saves_again_after_a_removal_is_kept(seen_in_list):
+    """Before the fix every later sync deleted it from the owner's real Spotify library,
+    because source stays 'myblog_added' forever."""
+    store, client, aid = _added_by_myblog(seen_in_list=seen_in_list)
+    store.items.clear()
+    _sync(store, client)
+    assert client.removed_calls == [["m1"]]  # the site removal still reaches Spotify
+
+    client.owner_saves("m1")
+    res = _sync(store, client)
+
+    assert client.removed_calls == [["m1"]]
+    assert (res["pulled"], res["removed"]) == (1, 0)
+    assert [it["album_id"] for it in store.items] == [aid]
+    again = _sync(store, client)
+    assert (again["pulled"], again["removed"], again["added"]) == (0, 0, 0)
+
+    # Taking it out on the site once more is a new removal, and still propagates.
+    store.items.clear()
+    _sync(store, client)
+    assert client._saved == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sync_between", [True, False])
+def test_an_album_removed_on_both_sides_then_saved_again_is_kept(sync_between):
+    """No DELETE was ever sent, so the row still says the album is in both places."""
+    store, client, aid = _added_by_myblog()
+    store.items.clear()
+    client._saved.clear()
+    if sync_between:
+        _sync(store, client)
+
+    client.owner_saves("m1")
+    res = _sync(store, client)
+
+    assert client.removed_calls == [] and res["pulled"] == 1
+
+
+@pytest.mark.unit
+def test_a_removal_finished_before_save_times_were_stored_counts_too():
+    """A row from before V61: out of both sides, with no time to compare."""
+    store, client, aid = _added_by_myblog()
+    store.items.clear()
+    _sync(store, client)
+    store.added_at.clear()
+
+    client.owner_saves("m1")
+
+    assert _sync(store, client)["pulled"] == 1 and client._saved == ["m1"]
+
+
+@pytest.mark.unit
+def test_a_re_save_whose_pull_fails_is_pulled_next_time_not_deleted(monkeypatch):
+    store, client, aid = _added_by_myblog()
+    store.items.clear()
+    _sync(store, client)
+    client.owner_saves("m1")
+    with monkeypatch.context() as m:
+        def fail(*_a, **_k):
+            raise RuntimeError("db error")
+
+        m.setattr("worker.service.library_sync_service._insert_bucket_item", fail)
+        assert _sync(store, client)["failed"] == 1
+
+    res = _sync(store, client)
+
+    assert (res["pulled"], res["removed"]) == (1, 0) and client._saved == ["m1"]
+
+
+@pytest.mark.unit
+def test_a_list_that_still_shows_the_removed_album_does_not_bring_it_back():
+    """Spotify's list can lag its own DELETE. The stale entry carries the old save time."""
+    store, client, _ = _added_by_myblog()
+    store.items.clear()
+    before = client.get_saved_albums()
+    _sync(store, client)
+    client.get_saved_albums = lambda: before
+
+    res = _sync(store, client)
+
+    assert res["pulled"] == 0 and store.items == []
+
+
+@pytest.mark.unit
+def test_a_failed_removal_is_retried():
+    store, client, aid = _added_by_myblog()
+    store.items.clear()
+    real_remove = client.remove_albums
+
+    def fail(_ids):
+        raise RuntimeError("spotify 500")
+
+    client.remove_albums = fail
+    _sync(store, client)
+    assert store.side[aid]["state"] == "failed"
+
+    client.remove_albums = real_remove
+    res = _sync(store, client)
+
+    assert (res["pulled"], res["removed"]) == (0, 1) and client._saved == []
+
+
+@pytest.mark.unit
+def test_our_own_second_save_is_not_taken_for_the_owners():
+    """Unsaved in the app while still in the bucket → MyBlog saves it again, at a new time.
+    Removing it on the site before a list showed that save must still remove it."""
+    store, client, _ = _added_by_myblog()
+    client._saved.clear()
+    _sync(store, client)
+    assert client._saved == ["m1"]
+
+    store.items.clear()
+    res = _sync(store, client)
+
+    assert (res["pulled"], res["removed"]) == (0, 1) and client._saved == []
+
 
 @pytest.mark.unit
 def test_pull_saved_album_not_in_bucket_appends_item():
