@@ -22,6 +22,7 @@ from worker.service.library_sync_service import (
     _finish_run,
     _enqueue_research,
     _stamp_added_at,
+    run_library_sync,
 )
 
 _TEST_DB_URL = os.environ.get("TEST_DB_URL")
@@ -243,3 +244,70 @@ def test_finish_stamps_the_claim_time_and_reports_a_mid_pass_request(factory):
     finally:
         with factory() as s, s.begin():
             s.execute(text("DELETE FROM users WHERE id = (SELECT user_id FROM review_buckets WHERE id = :b)"), {"b": b})
+
+
+# ── an album the owner saves again after MyBlog removed it ────────────────────
+
+class _Library:
+    """The owner's Spotify library: only what a pass calls."""
+
+    def __init__(self):
+        self.saved = {}
+        self.clock = 0
+
+    def save_albums(self, ids):
+        for sid in ids:
+            self.clock += 1
+            self.saved.setdefault(sid, f"2026-10-{self.clock:02d}T00:00:00Z")
+
+    def get_saved_albums(self):
+        return [{"id": s, "name": s, "_added_at": t} for s, t in self.saved.items()]
+
+    def check_saved_albums(self, ids):
+        return {s: s in self.saved for s in ids}
+
+    def remove_albums(self, ids):
+        for sid in ids:
+            self.saved.pop(sid, None)
+
+
+def test_a_re_saved_album_comes_back_instead_of_being_deleted(factory):
+    """Whole passes on real SQL — the fake cannot show that the stored timestamptz equals
+    the time Spotify listed. The passes commit, so they run on one connection whose outer
+    transaction is rolled back."""
+    with factory.kw["bind"].connect() as conn:
+        outer = conn.begin()
+        try:
+            if conn.execute(text("SELECT 1 FROM review_buckets WHERE kind = 'spotify_library'")).first():
+                pytest.skip("test database already holds a spotify_library bucket")
+            sessions = sessionmaker(bind=conn, join_transaction_mode="create_savepoint", future=True)
+            with sessions() as s, s.begin():
+                bucket_id, album_id = _bucket(s, "off"), _album(s)
+                _item(s, bucket_id, album_id)
+            sid = conn.execute(text("SELECT spotify_id FROM albums WHERE id = :a"), {"a": album_id}).scalar()
+            library = _Library()
+
+            def sync():
+                # Past the debounce window, as a later request would be.
+                _run(conn, bucket_id, started_at="now() - interval '1 hour'", finished_at="now() - interval '1 hour'")
+                return run_library_sync(sessions, library, writes_enabled=True)
+
+            assert sync()["added"] == 1
+            assert sync()["added"] == 0  # the list now shows our save; its time is stored
+            conn.execute(text("DELETE FROM review_bucket_items WHERE bucket_id = :b"), {"b": bucket_id})
+            assert sync()["removed"] == 1 and library.saved == {}
+
+            library.save_albums([sid])
+            res = sync()
+
+            assert (res["pulled"], res["removed"]) == (1, 0) and list(library.saved) == [sid]
+            assert conn.execute(
+                text("SELECT count(*) FROM review_bucket_items WHERE bucket_id = :b AND album_id = :a"),
+                {"b": bucket_id, "a": album_id},
+            ).scalar() == 1
+
+            # A site removal of the re-saved album is ours to send again.
+            conn.execute(text("DELETE FROM review_bucket_items WHERE bucket_id = :b"), {"b": bucket_id})
+            assert sync()["removed"] == 1 and library.saved == {}
+        finally:
+            outer.rollback()

@@ -23,9 +23,13 @@
 #   4. Diffs (catalog-known only):
 #        ADD    = B not in_spotify             → save_albums   (gated on writes_enabled)
 #        REMOVE = in_spotify & not in_bucket
-#                 & source='myblog_added'      → remove_albums (gated; NEVER preexisting)
-#        PULL   = L not in_bucket (not myblog) → insert bucket item + upsert side row
-#                                                (source='preexisting', synced)
+#                 & source='myblog_added'      → remove_albums (gated; NEVER preexisting,
+#                                                NEVER re-saved by the owner)
+#        PULL   = L not in_bucket (not myblog, → insert bucket item + upsert side row
+#                 or re-saved by the owner)      (source='preexisting' on insert, synced)
+#      Re-saved: `source` stays 'myblog_added' for good, so it cannot tell our own save
+#      from a later one the owner made in the Spotify app. Its added_at can — see
+#      _saved_again_by_owner.
 #   5. Per-album state: 'synced' on success / plan-only, 'failed' on a per-chunk write
 #      error (+ last_error), 'needs_attention' on scope/reauth. A per-album failure
 #      must NOT abort the pass.
@@ -38,6 +42,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from sqlalchemy.sql import text
@@ -90,6 +95,20 @@ def _bucket_album_ids(session, bucket_id) -> List[Any]:
         {"bid": bucket_id},
     ).fetchall()
     return [r.album_id for r in rows]
+
+
+def _saved_again_by_owner(row, listed_added_at: Optional[str]) -> bool:
+    """Is this saved album (a myblog_added one, not in the bucket) a save the OWNER made
+    after the one we know about? If so deleting it would undo what they just did.
+
+    We store the added_at of every save we see, so the same time means the same save: a
+    site removal still to be sent, or one just sent that Spotify's list does not show
+    yet. A different time is a new save (compared in UTC: within one zone Python ignores
+    the repeated hour of a clock change). With no time to compare (our own save, not yet
+    seen in a list; a row older than V61) only a finished removal counts as one."""
+    if listed_added_at and row.spotify_added_at:
+        return datetime.fromisoformat(listed_added_at) != row.spotify_added_at.astimezone(timezone.utc)
+    return not (row.in_bucket or row.in_spotify)
 
 
 def _upsert_side_row(
@@ -312,10 +331,17 @@ def _reconcile(
 
         # Existing provenance (source is immutable once stamped).
         existing_source: Dict[Any, str] = {}
+        listed_at = {sid_to_uuid[s]: t for s, t in added_at_by_sid.items() if s in sid_to_uuid}
+        saved_again: set = set()  # see _saved_again_by_owner
         for r in session.execute(
-            text("SELECT album_id, source FROM spotify_library_albums")
+            text(
+                "SELECT album_id, source, in_bucket, in_spotify, spotify_added_at "
+                "FROM spotify_library_albums"
+            )
         ).fetchall():
             existing_source[r.album_id] = r.source
+            if _saved_again_by_owner(r, listed_at.get(r.album_id)):
+                saved_again.add(r.album_id)
 
     # Bucket albums lacking a side row need a first-touch source stamp
     # (contains-check → 'preexisting' if already saved else 'myblog_added').
@@ -367,6 +393,7 @@ def _reconcile(
         if sid in sid_to_uuid
         and sid_to_uuid[sid] not in bucket_set
         and existing_source.get(sid_to_uuid[sid]) == "myblog_added"
+        and sid_to_uuid[sid] not in saved_again
     ]
     remove_sids = [sid for _, sid in remove_pairs]
 
@@ -375,7 +402,10 @@ def _reconcile(
         for sid in saved_ids
         if sid in sid_to_uuid
         and sid_to_uuid[sid] not in bucket_set
-        and existing_source.get(sid_to_uuid[sid]) != "myblog_added"
+        and (
+            existing_source.get(sid_to_uuid[sid]) != "myblog_added"
+            or sid_to_uuid[sid] in saved_again
+        )
     ]
 
     # 3b. Gated Spotify mutations (PUT/DELETE /me/albums). Plan-only just logs.
@@ -406,6 +436,16 @@ def _reconcile(
                 )
 
             # 4a. ADD = bucket albums NOT currently saved in Spotify.
+            if add_sids and writes_enabled:
+                # Our save has its own added_at, unknown until a list shows it. Forget the
+                # previous one, or the next pass would read ours as the owner's.
+                session.execute(
+                    text(
+                        "UPDATE spotify_library_albums SET spotify_added_at = NULL "
+                        "WHERE album_id = ANY(:ids) AND spotify_added_at IS NOT NULL"
+                    ),
+                    {"ids": sorted(add_aids, key=str)},
+                )
             if add_sids:
                 if add_scope:
                     for aid in add_aids:
@@ -450,9 +490,11 @@ def _reconcile(
                     summary["removed"] += len(remove_pairs)
 
             # 4c. PULL = saved in Spotify, NOT in the bucket, and NOT a myblog_added
-            #     row (those are REMOVE candidates). The other half of the never-delete
-            #     rule: a Library album kept out of the bucket is pulled IN, not deleted.
+            #     row (those are REMOVE candidates) — unless the owner saved it again. The
+            #     other half of the never-delete rule: a Library album kept out of the
+            #     bucket is pulled IN, not deleted.
             position = _next_bucket_position(session, bucket_id)
+            pull_failed: set = set()
             for aid, sid in pull_pairs:
                 # SAVEPOINT per item so a single bad PULL rolls back to the savepoint
                 # and the pass continues — a plain try/except inside session.begin()
@@ -469,13 +511,16 @@ def _reconcile(
                     summary["pulled"] += 1
                 except Exception as e:  # savepoint rolled back; never abort the pass
                     logger.error("PULL of album %s failed: %s", aid, e, exc_info=True)
+                    pull_failed.add(sid)
                     summary["failed"] += 1
 
             summary["skipped_unknown"] = len(unknown_ids)
 
             # 4d. Spotify saved time for the newest-saved order (V61). Every saved,
             #     catalog-known album, every pass; only rows whose value differs are
-            #     written. Concurrent passes are excluded by the run claim.
+            #     written. Concurrent passes are excluded by the run claim. Not an album
+            #     whose PULL just failed: with its new time stored, the next pass would
+            #     take the owner's save for one it already knew and delete it.
             # 4e. Auto-research (owner, 2026-10-15): queue the bucket's note-less
             #     albums per its research_mode. PULLs are raw SQL, so add_item's
             #     enqueue never sees them; this is their only path in.
@@ -487,7 +532,7 @@ def _reconcile(
                     _stamp_added_at(session, [
                         (sid_to_uuid[sid], added_at_by_sid[sid])
                         for sid in saved_ids
-                        if sid in sid_to_uuid and sid in added_at_by_sid
+                        if sid in sid_to_uuid and sid in added_at_by_sid and sid not in pull_failed
                     ])
             except Exception as e:
                 logger.error("saved-time stamp failed (reconcile kept): %s", e, exc_info=True)
