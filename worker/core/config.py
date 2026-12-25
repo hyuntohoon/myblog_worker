@@ -163,11 +163,16 @@ class Settings(BaseSettings):
     RELEASE_POLL_HORIZON_DAYS: int = 180
     RELEASE_POLL_MB_ARTISTS_PER_TICK: int = 70
     RELEASE_POLL_ITUNES_ARTISTS_PER_TICK: int = 22
-    RELEASE_POLL_TIME_BUDGET_SEC: float = 90.0
+    RELEASE_POLL_TIME_BUDGET_SEC: float = 90.0  # iTunes mode; MusicBrainz mode is below
     # Failed iTunes artistId resolutions are sentinel-cached (artist_source_ids
     # 'not_found') and re-attempted after this many days — new UPC-bearing
     # catalog albums can make a previously-unresolvable artist resolvable.
     RELEASE_POLL_RESOLVE_RETRY_DAYS: int = 30
+
+    # Wall-clock budget shared by the two MusicBrainz jobs (alias fill, upcoming-release
+    # poll). Checked before each lookup, and one lookup that hangs on both tries adds about
+    # 32 s, so the worst end is ~107 s of the 120 s Lambda.
+    MUSICBRAINZ_TIME_BUDGET_SEC: float = 75.0
     ITUNES_LOOKUP_URL: str = "https://itunes.apple.com/lookup"
     ITUNES_THROTTLE_S: float = 3.5
 

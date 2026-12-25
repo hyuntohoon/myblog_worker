@@ -77,16 +77,11 @@ def seed_rows(engine):
     """Seed 3 NULL-MBID artists + 1 pre-existing artist whose MBID collides
     with the canned MB top-1 candidate. Cleaned up at the end of the test.
 
-    Spotify IDs use a '#' prefix so they sort BEFORE every real base62
-    Spotify ID ('0'–'9' / 'A'–'Z' / 'a'–'z') under C.UTF-8 collation
-    ('#' = 0x23, '0' = 0x30). This guarantees the seeds land inside the
-    ``WHERE musicbrainz_id IS NULL ORDER BY spotify_id LIMIT 10`` window. CI's
-    canonical database is deterministic; the ordering also protects local runs
-    pointed at a populated developer database.
+    The job takes a random 10 of the NULL-MBID pool, so all three seeds are certain
+    to be picked only while the pool holds at most 10 rows. CI's canonical database
+    does; the guard below fails loudly on a populated developer database.
     """
     pre_existing_mbid = "bug18-test-occupied-mbid-0001"
-    # '#' prefix sorts before '0' in C.UTF-8 (byte 0x23 < 0x30), ensuring
-    # these rows are always first in ORDER BY spotify_id LIMIT 10.
     sids = [
         "#bug18-test-sid-001",  # row 1: 1st candidate taken → adopt 2nd
         "#bug18-test-sid-002",  # row 2: all candidates taken → sentinel
@@ -110,31 +105,16 @@ def seed_rows(engine):
                "mbid": pre_existing_mbid})
         conn.commit()
 
-    # Precondition guard: assert the 3 NULL-mbid seeds actually landed in
-    # the LIMIT 10 window.  If a collation change or new bulk-import pushes
-    # them out, this fires with a clear message instead of a later
-    # misleading "None == …" assertion failure.
+    # Precondition guard: with more than 10 pending rows the random batch could miss a
+    # seed, which would surface as a misleading "None == …" failure.
     with engine.connect() as conn:
-        window = conn.execute(
-            text("""
-                SELECT spotify_id
-                  FROM artists
-                 WHERE musicbrainz_id IS NULL
-                 ORDER BY spotify_id
-                 LIMIT 10
-            """)
-        ).fetchall()
-    window_sids = {r[0] for r in window}
-    null_seeds = sids[:3]  # the 4th has a real mbid, won't appear here
-    missing = [s for s in null_seeds if s not in window_sids]
-    if missing:
-        pre_existing_count = len(window_sids - set(null_seeds))
+        pending = conn.execute(
+            text("SELECT count(*) FROM artists WHERE musicbrainz_id IS NULL")
+        ).scalar_one()
+    if pending > 10:
         pytest.fail(
-            f"seed rows pushed out of LIMIT 10 window by "
-            f"{pre_existing_count} pre-existing NULL rows — "
-            f"test isolation broken. Missing: {missing}. "
-            f"Fix: use a spotify_id prefix that sorts before all real IDs "
-            f"under C.UTF-8 collation."
+            f"{pending} artists have a NULL musicbrainz_id — the seeds are not certain to be "
+            f"in the job's random batch of 10. Use an empty test database."
         )
 
     yield {"sids": sids, "occupied_mbid": pre_existing_mbid}
@@ -156,7 +136,7 @@ def _patched_fetch(*, occupied_mbid: str):
     - 'BUG18 Stuck Two': all candidates taken → returns sentinel.
     - 'BUG18 Clean': clean path, no pre-check call needed.
     """
-    def side_effect(name, spotify_genres=None, is_mbid_taken=None):
+    def side_effect(name, spotify_genres=None, is_mbid_taken=None, deadline=None):
         assert callable(is_mbid_taken), "service must forward is_mbid_taken"
         if name == "BUG18 Stuck One":
             assert is_mbid_taken(occupied_mbid) is True, \

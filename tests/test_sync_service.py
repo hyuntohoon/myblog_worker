@@ -487,7 +487,7 @@ def test_generate_and_save_aliases_isolates_unique_collision(mock_fetch):
     rows = [(f"sid{i}", f"name{i}", []) for i in range(10)]
     collision_mbid = "collide-mbid"
 
-    def fetch_side_effect(name, spotify_genres=None, is_mbid_taken=None):
+    def fetch_side_effect(name, spotify_genres=None, is_mbid_taken=None, deadline=None):
         if name == "name5":
             return (collision_mbid, [])
         idx = name[4:]
@@ -514,7 +514,7 @@ def test_generate_and_save_aliases_isolates_unique_collision(mock_fetch):
 def test_generate_and_save_aliases_all_succeed(mock_fetch):
     """No collisions: all 10 rows persist with no rollbacks."""
     rows = [(f"sid{i}", f"name{i}", ["케이팝"]) for i in range(10)]
-    mock_fetch.side_effect = lambda name, spotify_genres=None, is_mbid_taken=None: (
+    mock_fetch.side_effect = lambda name, spotify_genres=None, is_mbid_taken=None, deadline=None: (
         f"mbid-{name[4:]}",
         [f"alias-{name[4:]}"],
     )
@@ -572,7 +572,7 @@ def test_generate_and_save_aliases_pre_check_outcome_accounting(mock_fetch):
         ("sid-evict",    "Pre-check Evict", ["k-pop"]),
     ]
 
-    def fetch_side_effect(name, spotify_genres=None, is_mbid_taken=None):
+    def fetch_side_effect(name, spotify_genres=None, is_mbid_taken=None, deadline=None):
         # is_mbid_taken is provided by the service in this PR — assert that
         # the plumbing actually wires it through (not silently dropped).
         assert callable(is_mbid_taken)

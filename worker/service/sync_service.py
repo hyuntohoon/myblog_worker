@@ -3,11 +3,16 @@ from __future__ import annotations
 from typing import Dict, Any, List, NamedTuple, Optional, Set
 import json
 import logging
+import time
 from sqlalchemy import bindparam, text
 from sqlalchemy.exc import IntegrityError
 from myblog_shared_db.genre_mapping import attachable_slugs
 from worker.clients.spotify_client import spotify
-from worker.clients.musicbrainz_client import fetch_artist_mbid_and_aliases
+from worker.clients.musicbrainz_client import (
+    MusicBrainzTransientError,
+    fetch_artist_mbid_and_aliases,
+)
+from worker.core.config import settings
 from worker.service.artist_enrich_service import enrich_artists
 
 logger = logging.getLogger(__name__)
@@ -399,6 +404,11 @@ def generate_and_save_aliases(session_factory) -> None:
     artist, committed per row so a UNIQUE collision (BUG-17) on one MBID does not
     roll back the rest of the batch. If no MB match is found, musicbrainz_id is
     set to MBID_NOT_FOUND so the artist is skipped on the next scheduled run.
+
+    When MusicBrainz cannot be asked (503, refused, timeout) or the time budget ends the
+    run, the row stays NULL and a later run picks it up. The batch is therefore a random
+    sample of the NULL pool: in a fixed order, artists whose lookup fails every time would
+    hold the 10 slots at the head for ever.
     """
     try:
         with session_factory() as session:
@@ -411,7 +421,7 @@ def generate_and_save_aliases(session_factory) -> None:
                     SELECT spotify_id, name, genres
                     FROM artists
                     WHERE musicbrainz_id IS NULL
-                    ORDER BY spotify_id
+                    ORDER BY random()
                     LIMIT 10
                 """)
             ).fetchall()
@@ -440,18 +450,33 @@ def generate_and_save_aliases(session_factory) -> None:
                     text("SELECT 1 FROM artists WHERE musicbrainz_id = :mbid LIMIT 1"),
                     {"mbid": mbid},
                 ).first()
+                # The candidate's detail request comes next: hold no transaction across it.
+                session.commit()
                 return row is not None
 
             succeeded = 0
             skipped_collision = 0
             skipped_precheck = 0
-            for row in rows:
+            unavailable = 0
+            deadline = time.monotonic() + settings.MUSICBRAINZ_TIME_BUDGET_SEC
+            for i, row in enumerate(rows):
+                if time.monotonic() > deadline:
+                    logger.warning("alias_fill: budget stop after %d/%d artists", i, len(rows))
+                    break
                 sid, name, genres = row[0], row[1], row[2]
-                mbid, aliases = fetch_artist_mbid_and_aliases(
-                    name,
-                    spotify_genres=genres or [],
-                    is_mbid_taken=_is_mbid_taken,
-                )
+                try:
+                    mbid, aliases = fetch_artist_mbid_and_aliases(
+                        name,
+                        spotify_genres=genres or [],
+                        is_mbid_taken=_is_mbid_taken,
+                        deadline=deadline,
+                    )
+                except MusicBrainzTransientError as exc:
+                    unavailable += 1
+                    logger.warning(
+                        "alias_fill: sid=%s name=%s left for a later run: %s", sid, name, exc
+                    )
+                    continue
                 # MBID_NOT_FOUND result (no MB hit, or all candidates evicted
                 # by pre-check) still gets written so the partial UNIQUE
                 # (BUG-13) lets the row leave the IS NULL pool on the next
@@ -483,15 +508,16 @@ def generate_and_save_aliases(session_factory) -> None:
 
             logger.info(
                 "MB lookup done: %d ok, %d sentinel (no MB match or pre-check evicted), "
-                "%d skipped (UNIQUE collision), of %d looked up",
-                succeeded, skipped_precheck, skipped_collision, len(rows),
+                "%d skipped (UNIQUE collision), %d left for a later run (MB unavailable), "
+                "of %d selected",
+                succeeded, skipped_precheck, skipped_collision, unavailable, len(rows),
             )
 
     except Exception as e:
         # Re-raise so the EventBridge invocation is marked failed and the Lambda
         # Errors alarm fires. Per-artist MB misses are already absorbed inside
-        # fetch_artist_mbid_and_aliases (→ MBID_NOT_FOUND) and per-row UNIQUE
-        # collisions are caught above, so this only triggers on catastrophic
+        # fetch_artist_mbid_and_aliases (→ MBID_NOT_FOUND), and MB outages and per-row
+        # UNIQUE collisions are caught above, so this only triggers on catastrophic
         # failures (DB down, session_factory error) — which must be visible, not
         # swallowed into a silent "success". This is the alias entry point only;
         # SQS album sync is a separate invocation, so surfacing here cannot block

@@ -214,7 +214,7 @@ def _mb_pass(
     events: List[Dict[str, Any]] = []
     started = time.monotonic()
     for i, (artist_id, mbid) in enumerate(sweep):
-        if i and time.monotonic() - started > settings.RELEASE_POLL_TIME_BUDGET_SEC:
+        if i and time.monotonic() - started > settings.MUSICBRAINZ_TIME_BUDGET_SEC:
             counters["budget_stop"] = 1
             logger.warning("release poll (mb): budget stop after %d/%d artists", i, len(sweep))
             break
