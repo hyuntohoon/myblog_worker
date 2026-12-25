@@ -155,6 +155,7 @@ def test_happy_path_filters_known_and_gates_low_pop(monkeypatch):
         "confirm_candidates": 0, "confirm_flipped": 0, "confirm_inserted": 0,
         "confirm_gate_skipped": 0,
         "tracked_enqueue_gate_skipped": 0, "tracked_confirm_gate_skipped": 0,
+        "errors": 0,
     }
     # non-watchlist artists keep the full-length-only sweep (OQ5 scope bound)
     assert all(g == "album" for _, g in catalog.artist_calls)
@@ -546,3 +547,41 @@ def test_tracked_low_pop_release_counted_and_logged_not_enqueued(monkeypatch, ca
     assert "trk-new:pop=4" in caplog.text
     assert "not inserted: trk-new:pop=4 date=2026-07-12" in caplog.text
     assert "trk-old" not in caplog.text and "w-low:pop" not in caplog.text
+
+
+class _FailingCatalog(_FakeCatalog):
+    """`get_artist_albums` raises for the artists in `broken`."""
+
+    def __init__(self, *args, broken=(), **kw):
+        super().__init__(*args, **kw)
+        self.broken = set(broken)
+
+    def get_artist_albums(self, artist_sid, include_groups="album", **kw):
+        items = super().get_artist_albums(artist_sid, include_groups, **kw)
+        if artist_sid in self.broken:
+            raise RuntimeError("Spotify 404")
+        return items
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("broken", ["artA", "artB", "artC"])
+def test_one_failing_artist_does_not_cancel_the_tick(monkeypatch, broken):
+    monkeypatch.setattr(ais.settings, "INGEST_SINCE", "2026-06-10")
+    artists = ["artA", "artB", "artC"]
+    catalog = _FailingCatalog(
+        discographies={a: [{"id": f"alb-{a}", "release_date": "2026-07-01"}] for a in artists},
+        full_albums={f"alb-{a}": 90 for a in artists},
+        broken={broken},
+    )
+    counters, enqueued = _run(_FakeSession(eligible=[(a, False) for a in artists]), catalog)
+
+    assert enqueued == [f"alb-{a}" for a in artists if a != broken]
+    assert counters["errors"] == 1 and counters["swept"] == 3
+
+
+@pytest.mark.unit
+def test_every_artist_failing_still_fails_the_invocation():
+    catalog = _FailingCatalog({}, {}, broken={"artA", "artB"})
+    with pytest.raises(RuntimeError, match="Spotify 404"):
+        _run(_FakeSession(eligible=[("artA", False), ("artB", False)]), catalog)
+    assert [a for a, _ in catalog.artist_calls] == ["artA", "artB"]
