@@ -152,6 +152,7 @@ def run_album_ingest(
         "confirm_candidates": 0, "confirm_flipped": 0, "confirm_inserted": 0,
         "confirm_gate_skipped": 0,
         "tracked_enqueue_gate_skipped": 0, "tracked_confirm_gate_skipped": 0,
+        "errors": 0,
     }
 
     # Read the catalog cap + eligible-artist list in a short session, then CLOSE
@@ -224,9 +225,16 @@ def run_album_ingest(
     tracked_recent: set = set()
     confirm_candidates: List[Dict[str, Any]] = []
     for artist_sid, artist_id, watch, tracked in sweep:
-        items = catalog_client.get_artist_albums(
-            artist_sid, include_groups="album,single" if watch else "album"
-        )
+        try:
+            items = catalog_client.get_artist_albums(
+                artist_sid, include_groups="album,single" if watch else "album"
+            )
+        except Exception as exc:  # one failed artist never cancels the tick
+            counters["errors"] += 1
+            logger.warning("album_ingest: artist %s failed: %s", artist_sid, exc)
+            if counters["errors"] == len(sweep):
+                raise  # nobody answered — an outage, not one bad artist
+            continue
         counters["discovered"] += len(items)
         for alb in items:
             key = _release_date_key(alb.get("release_date", ""))
@@ -321,7 +329,8 @@ def run_album_ingest(
         "tracked_enqueue_gate_skipped=%(tracked_enqueue_gate_skipped)d "
         "tracked_confirm_gate_skipped=%(tracked_confirm_gate_skipped)d "
         "classical_excluded=%(classical_excluded)d "
-        "classical_holdout=%(classical_holdout)d",
+        "classical_holdout=%(classical_holdout)d "
+        "errors=%(errors)d",
         counters,
     )
     return counters

@@ -3,7 +3,10 @@ from __future__ import annotations
 import logging
 import re
 import socket
-from typing import Callable, Optional
+import time
+from functools import partial
+from typing import Any, Callable, Optional
+from urllib.error import HTTPError
 
 import musicbrainzngs
 
@@ -13,10 +16,20 @@ logger = logging.getLogger(__name__)
 # so a hung MB connection would otherwise block until the Lambda 120s ceiling.
 # Bound it with a process-default socket timeout. The other worker clients are
 # unaffected: httpx (Spotify) passes explicit timeout=20, and the DB engine's
-# batch upserts complete well under this. socket.timeout raised on a stall is
-# caught by fetch_artist_mbid_and_aliases' broad except → MBID_NOT_FOUND, so one
-# slow artist degrades gracefully instead of failing the whole alias run.
+# batch upserts complete well under this. A stall surfaces as
+# MusicBrainzTransientError, which both callers isolate to the one artist.
 socket.setdefaulttimeout(15)
+
+# musicbrainzngs retries a 503 or a stalled read 8 times INSIDE one call, with 56 s of
+# sleeps, and offers no public knob — two such calls outlive the 120 s Lambda while the
+# jobs can only check their time budget between calls. Turn its loop off and retry once in
+# `_mb_call` instead, where every try also passes the library's 1 req/s limiter (its own
+# retries bypass it).
+musicbrainzngs.musicbrainz._safe_read = partial(
+    musicbrainzngs.musicbrainz._safe_read, max_retries=1
+)
+_MB_TRIES = 2
+_MB_RETRY_DELAY_SEC = 2.0
 
 # BUG-15 Step 4 — hangul tiebreaker. Step 1 의 country=NULL pass-through 사각지대
 # (hint=KR + candidate.country 미정의 → permissive accept) 가 Step 2 reset 후 prod
@@ -45,6 +58,28 @@ _MIN_SCORE = 90
 # Sentinel stored in musicbrainz_id when we searched but found no match.
 # Prevents the worker from re-querying the same artist on every EventBridge run.
 MBID_NOT_FOUND = "not_found"
+
+
+class MusicBrainzTransientError(Exception):
+    """MusicBrainz gave no usable answer (503, refused, timeout, unreadable body) —
+    retry the artist on a later run, never ``not_found``."""
+
+
+def _mb_call(fn: Callable[..., dict], *args: Any, **kwargs: Any) -> dict:
+    """One MusicBrainz lookup, tried at most ``_MB_TRIES`` times."""
+    last: Optional[Exception] = None
+    for attempt in range(_MB_TRIES):
+        if attempt:
+            time.sleep(_MB_RETRY_DELAY_SEC)
+        try:
+            return fn(*args, **kwargs)
+        except musicbrainzngs.NetworkError as exc:
+            last = exc
+        except musicbrainzngs.ResponseError as exc:
+            if isinstance(exc.cause, HTTPError):
+                raise  # 400/404/411 — MB answered; asking again changes nothing
+            last = exc  # a 200 whose body is not MusicBrainz XML
+    raise MusicBrainzTransientError(str(last)) from last
 
 # Spotify-genre substring → ISO 3166-1 alpha-2 country code.
 # BUG-15 RFC Step 3 — 한국 origin 의 needle 을 추가. Spotify 가 ko-KR locale 로
@@ -109,6 +144,7 @@ def fetch_artist_mbid_and_aliases(
     name: str,
     spotify_genres: Optional[list[str]] = None,
     is_mbid_taken: Optional[Callable[[str], bool]] = None,
+    deadline: Optional[float] = None,
 ) -> tuple[Optional[str], list[str]]:
     """Search MusicBrainz for an artist by name and return (mbid, aliases).
 
@@ -124,12 +160,17 @@ def fetch_artist_mbid_and_aliases(
     cycles; safety net is the partial UNIQUE on artists.musicbrainz_id (BUG-13)
     + per-row IntegrityError catch in the caller (BUG-17). Default `None`
     preserves the pre-BUG-18 behavior (unit tests + back-compat).
+
+    Raises MusicBrainzTransientError when MusicBrainz could not be asked, or when
+    `deadline` (a `time.monotonic()` value) passes before a candidate's detail
+    request — one artist can need up to 10 of those. The artist is undecided then,
+    so the caller must not write the sentinel.
     """
     try:
         # BUG-14 — `query=` 자유형 Lucene 으로 전환해 default 필드 union
         # (artist + sort name + alias 등) 을 모두 검색. 기존 `artist=name` 은
         # 내부적으로 `artist:"X"` 로 좁혀 한글 alias index 를 못 잡았음.
-        result = musicbrainzngs.search_artists(query=_escape_lucene(name), limit=10)
+        result = _mb_call(musicbrainzngs.search_artists, query=_escape_lucene(name), limit=10)
         artist_list = result.get("artist-list", [])
 
         if not artist_list:
@@ -168,7 +209,9 @@ def fetch_artist_mbid_and_aliases(
                 )
                 continue
 
-            detail = musicbrainzngs.get_artist_by_id(mbid, includes=["aliases"])
+            if deadline is not None and time.monotonic() > deadline:
+                raise MusicBrainzTransientError("time budget reached")
+            detail = _mb_call(musicbrainzngs.get_artist_by_id, mbid, includes=["aliases"])
             artist_data = detail.get("artist", {})
             raw_aliases = artist_data.get("alias-list", [])
 
@@ -200,6 +243,8 @@ def fetch_artist_mbid_and_aliases(
         logger.info("MB: no plausible match for '%s' after cross-check", name)
         return MBID_NOT_FOUND, []
 
+    except MusicBrainzTransientError:
+        raise
     except musicbrainzngs.ResponseError as exc:
         logger.warning("MB API error for '%s': %s", name, exc)
         return MBID_NOT_FOUND, []
@@ -218,7 +263,8 @@ def search_upcoming_release_groups(mbid: str, date_from: str, date_to: str) -> l
     escaping is needed. Errors raise to the caller, which isolates the one
     artist (log + continue) instead of failing the tick. musicbrainzngs'
     process-wide 1 req/s rate limiter provides the MB throttle."""
-    result = musicbrainzngs.search_release_groups(
+    result = _mb_call(
+        musicbrainzngs.search_release_groups,
         query=f"arid:{mbid} AND firstreleasedate:[{date_from} TO {date_to}]",
         limit=100,
     )

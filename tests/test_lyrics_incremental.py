@@ -13,6 +13,8 @@ Two units, both DB-free:
 from __future__ import annotations
 
 import json
+import threading
+import time
 import uuid
 from unittest.mock import MagicMock, patch
 
@@ -80,6 +82,19 @@ class TestLrclibClient:
         client._client.get = MagicMock(side_effect=httpx.ConnectError("boom"))
         with pytest.raises(LrclibTransientError):
             client.search_candidates("Hello", "Adele", max_retries=2)
+
+    @pytest.mark.parametrize("call", [
+        lambda c: c.search_candidates("Hello", "Adele"),
+        lambda c: c.get_by_id(1),
+    ], ids=["search", "get_by_id"])
+    @patch("worker.clients.lrclib_client.time.sleep", return_value=None)
+    def test_a_200_that_is_not_json_is_transient(self, _sleep, call):
+        client = LrclibClient()
+        page = httpx.Response(200, text="<html>maintenance</html>",
+                              request=httpx.Request("GET", "https://lrclib.test"))
+        client._client.get = MagicMock(return_value=page)
+        with pytest.raises(LrclibTransientError):
+            call(client)
 
 
 # --------------------------------------------------------------------------
@@ -166,6 +181,33 @@ def test_transient_error_is_skipped_not_written():
     assert metrics["evaluated"] == 0
     assert metrics["skipped_transient"] == 1
     session.execute.assert_not_called()  # never poisoned as not_found
+
+
+def test_budget_holds_when_requests_hang():
+    """The deadline used to be checked only when a fetch completed, so a hung LRCLIB held
+    the run for the full length of its own retries (~66 s per wave)."""
+    release = threading.Event()
+
+    class _HangingClient(_FakeClient):
+        def search_candidates(self, title, artist, **kw):
+            if title != "Hello":
+                release.wait(timeout=10)
+            return super().search_candidates(title, artist, **kw)
+
+    tracks = [_track_row()] + [_track_row(title=f"Hang {i}") for i in range(5)]
+    svc, session = _service(
+        _HangingClient(result=[_matching_candidate()]), tracks,
+        concurrency=2, time_budget_sec=0.5,
+    )
+    started = time.monotonic()
+    try:
+        metrics = svc.collect()
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+    assert elapsed < 3
+    assert metrics["evaluated"] == 1          # what did answer is kept
+    assert metrics["skipped_budget"] == 5     # the rest stays selectable
 
 
 def test_over_budget_tracks_are_left_for_next_run():
