@@ -52,7 +52,8 @@ class LrclibClient:
         """GET ``/api/search`` -> ``list[Candidate]``.
 
         404 / empty body -> ``[]`` (legitimate no-match; caller parks as ``not_found``).
-        network / 5xx / 429 -> retried with linear backoff, then ``LrclibTransientError``.
+        network / 5xx / 429 / non-JSON body -> retried with linear backoff, then
+        ``LrclibTransientError``.
         """
         params = {"track_name": title, "artist_name": artist}
         last = None
@@ -69,7 +70,8 @@ class LrclibClient:
                 data = resp.json()
                 recs = data if isinstance(data, list) else []
                 return [Candidate.from_api(r) for r in recs]
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
+            except (httpx.TransportError, httpx.TimeoutException, ValueError) as exc:
+                # ValueError: a 200 whose body is not JSON (a proxy or maintenance page).
                 last = repr(exc)
                 time.sleep(1.0 * (attempt + 1))
                 continue
@@ -100,7 +102,7 @@ class LrclibClient:
                 resp.raise_for_status()
                 data = resp.json()
                 return Candidate.from_api(data) if isinstance(data, dict) else None
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
+            except (httpx.TransportError, httpx.TimeoutException, ValueError) as exc:
                 last = repr(exc)
                 time.sleep(1.0 * (attempt + 1))
                 continue

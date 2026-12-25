@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
@@ -268,12 +269,14 @@ def run_eval_batch(
     # as_completed (NOT executor.map): map submits every fetch eagerly and the executor's
     # context-exit waits for ALL of them, so a stalled LRCLIB could run past the 120s Lambda
     # timeout. Here, hitting the deadline cancels not-yet-started fetches (cancel_futures) and
-    # returns without waiting on in-flight ones — a real wall-clock cap. Completion order is
-    # immaterial: rows are independent, and selection order only governs which tracks we chose.
+    # returns without waiting on in-flight ones — a real wall-clock cap. The timeout makes it
+    # hold when every in-flight fetch hangs and none completes to run the check. Completion
+    # order is immaterial: rows are independent, and selection order only governs which tracks
+    # we chose.
     ex = ThreadPoolExecutor(max_workers=concurrency)
     try:
         futures = [ex.submit(fetch_one, row) for row in tracks]
-        for fut in as_completed(futures):
+        for fut in as_completed(futures, timeout=max(0.0, deadline - time.monotonic())):
             if time.monotonic() > deadline:
                 logger.warning("%s: time budget hit — deferring remainder", log_prefix)
                 break
@@ -366,6 +369,9 @@ def run_eval_batch(
             metrics[outcome.match_status] = metrics.get(outcome.match_status, 0) + 1
             _count_promotion(metrics, outcome)
             _count_supersession(metrics, row, outcome)
+    except FuturesTimeoutError:
+        logger.warning("%s: time budget hit with fetches in flight — deferring remainder",
+                       log_prefix)
     finally:
         # Whatever we didn't reach (budget) simply stays selectable for the next run.
         metrics["skipped_budget"] = (
