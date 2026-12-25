@@ -102,9 +102,11 @@ class AlbumSyncService:
 
         # 1) 앨범 배치 조회 — runs BEFORE any session is opened.
         albums: List[Dict[str, Any]] = spotify.get_albums(album_ids, market=mkt)
-        self.sync_fetched_albums(albums)
+        self.sync_fetched_albums(albums, market=mkt)
 
-    def sync_fetched_albums(self, albums: List[Dict[str, Any]]) -> None:
+    def sync_fetched_albums(
+        self, albums: List[Dict[str, Any]], market: Optional[str] = None
+    ) -> None:
         """Steps 2-5 for a payload the caller has ALREADY read from GET /albums.
 
         The back-catalogue ingest has to read each album to see its popularity before it
@@ -114,6 +116,17 @@ class AlbumSyncService:
         """
         if not albums:
             return
+
+        # GET /albums nests only the first 50 tracks. Read the full list of a longer album
+        # here, before any session is opened.
+        for alb in albums:
+            if not alb or not alb.get("id"):
+                continue
+            nested = alb.get("tracks") or {}
+            if (alb.get("total_tracks") or 0) > len(nested.get("items") or []):
+                tracks = spotify.get_album_tracks(alb["id"], market=market)
+                if len(tracks) > len(nested.get("items") or []):
+                    alb["tracks"] = {**nested, "items": tracks}
 
         # 2) 데이터 수집 (순수 계산, DB 접속 없음)
         collected = self._collect(albums)

@@ -203,6 +203,52 @@ def test_no_transaction_is_open_during_any_spotify_call(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("entry", ["sync_albums_batch", "sync_fetched_albums"])
+def test_an_album_longer_than_the_nested_page_is_stored_whole(
+    monkeypatch, engine, session_factory, tracker, entry
+):
+    """GET /albums nests at most 50 tracks; the rest come from the paginated endpoint,
+    read before any transaction opens. The short album next to it costs no extra call."""
+    def _track(i):
+        return {"id": f"long-{i:02d}", "name": f"T{i}", "track_number": i,
+                "duration_ms": 1000, "artists": [{"id": "artist-a", "name": "A"}]}
+
+    full = [_track(i) for i in range(1, 61)]
+    long_album = {**_album_payload(), "id": "album-long", "total_tracks": 60,
+                  "tracks": {"items": full[:50], "next": "https://api.spotify.test/next"}}
+    albums = [long_album, None, _album_payload()]
+    asked = []
+
+    def _get_album_tracks(album_id, market=None):
+        asked.append((album_id, market))
+        tracker.record_http_call("get_album_tracks")
+        return full
+
+    monkeypatch.setattr(sync_service.spotify, "get_albums", lambda ids, market: albums)
+    monkeypatch.setattr(sync_service.spotify, "get_album_tracks", _get_album_tracks)
+    monkeypatch.setattr(
+        artist_enrich.spotify, "get_artists_batch",
+        lambda ids: [_artist_detail(sid) for sid in ids],
+    )
+
+    service = AlbumSyncService(session_factory)
+    if entry == "sync_albums_batch":
+        service.sync_albums_batch(["album-long", "x", "album-1"], "US")
+        assert asked == [("album-long", "US")]
+    else:
+        service.sync_fetched_albums(albums)
+        assert asked == [("album-long", None)]
+
+    assert tracker.observed_at_http == [("get_album_tracks", 0)]
+    with engine.connect() as conn:
+        stored = dict(conn.execute(text(
+            "SELECT al.spotify_id, count(*) FROM tracks t JOIN albums al ON al.id = t.album_id"
+            " GROUP BY al.spotify_id"
+        )).fetchall())
+    assert stored == {"album-long": 60, "album-1": 2}
+
+
+@pytest.mark.unit
 def test_bulk_inserts_are_sorted_by_conflict_key(monkeypatch, session_factory, tracker):
     """audit §9 C-9: every bulk insert takes row locks in a stable order.
 
