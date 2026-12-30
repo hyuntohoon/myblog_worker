@@ -8,9 +8,13 @@ against a real Postgres.
 The interleave is forced rather than left to luck: each batch runs its artists
 upsert one row at a time and, after the first row, waits for the other batch to
 have locked ITS first row. Unsorted, the first rows differ, so both proceed and
-then need each other's row — a deadlock every time. Sorted, both start on the
-same row, the second batch blocks inside Postgres and never signals, the first
-times out of the wait, commits, and releases it.
+then need each other's row — a deadlock. Sorted, both start on the same row,
+the second batch blocks inside Postgres and never signals, the first times out
+of the wait, commits, and releases it.
+
+The wait is bounded, so a batch that is slower than that to start would run
+alone and not deadlock. The test therefore also asserts that both batches took
+the artist rows in the same order, which does not depend on timing.
 
 The batches commit for real (a rolled-back outer transaction cannot span two
 connections), so the rows carry a per-run prefix and are deleted afterwards.
@@ -22,7 +26,7 @@ import threading
 import uuid
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 
 import worker.service.sync_service as sync_service
@@ -105,10 +109,16 @@ def _delete_rows(engine, prefix: str) -> None:
 
 @pytest.fixture
 def engine():
-    # lock_timeout: a broken run must fail, not hang the suite.
-    eng = create_engine(
-        _TEST_DB_URL, future=True, connect_args={"options": "-c lock_timeout=20s"}
-    )
+    eng = create_engine(_TEST_DB_URL, future=True)
+
+    # A broken run must fail, not hang the suite. SET after connecting, because
+    # connection poolers reject this as a startup option.
+    @event.listens_for(eng, "connect")
+    def _lock_timeout(dbapi_conn, _record):
+        with dbapi_conn.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '20s'")
+        dbapi_conn.commit()
+
     yield eng
     eng.dispose()
 
@@ -162,6 +172,7 @@ def test_batches_sharing_artists_in_opposite_order_do_not_deadlock(
     # Guards the harness: if the upsert stops being one executemany, nothing
     # above was interleaved and a pass would mean nothing.
     assert all(len(order) == 2 for order in orders.values()), orders
+    assert orders["one"] == orders["two"], f"batches lock artists in different orders: {orders}"
 
     with engine.connect() as conn:
         linked = conn.execute(
