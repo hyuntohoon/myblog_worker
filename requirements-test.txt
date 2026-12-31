@@ -1,3 +1,5 @@
 # requirements-test.txt
 # 기존 requirements.txt에 추가로 설치
 pytest>=8.0
+# Pinned so a new release cannot turn the required check red on its own.
+ruff==0.17.8
