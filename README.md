@@ -13,7 +13,7 @@
 ### 반복 함정 (FIX-bug-audit-2026-07 WS-C)
 
 - **DB 세션/트랜잭션을 수 분짜리 외부 API 루프에 걸쳐 열어두지 말 것.** Neon pooler가 idle-in-transaction 커넥션을 끊어 ProtocolViolation이 납니다. `fetch → materialize(읽기 세션 닫기) → 외부 루프 → 새 짧은 쓰기 세션` 패턴을 쓰세요 (lyrics 파이프라인이 레퍼런스). album_ingest / saved_tracks_sync / library_sync가 이 패턴으로 정리됨.
-- **bulk `ON CONFLICT` upsert는 conflict key로 정렬**한 뒤 실행 (10-way SQS 동시성에서 row-lock 데드락 방지). artists뿐 아니라 albums/tracks도 정렬됨 (`sync_service.py`).
+- **bulk `ON CONFLICT` upsert는 conflict key로 정렬**한 뒤 실행 (10-way SQS 동시성에서 row-lock 데드락 방지). artists뿐 아니라 albums/tracks도 정렬됨 (`sync_service.py`). 회귀 테스트: artists·albums·tracks 정렬은 `tests/test_sync_lock_order.py`, junction 테이블 정렬은 `tests/test_sync_txn_boundary.py`, 실제 Postgres에서의 artists 데드락은 `tests/integration/test_sync_lock_order_db.py` (`TEST_DB_URL` 없으면 skip).
 - **핸들러가 소유한 `session.begin()` 트랜잭션 안에서 raw `conn.commit()` 호출 금지** — 세션 트랜잭션을 deassociate시켜 `InvalidRequestError`가 납니다. 배치 커밋은 소유 세션으로, 실패 시 `session.rollback()`.
 
 ---
