@@ -132,6 +132,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.lock -r requirements-test.txt
 
+      - name: Lint (ruff)
+        run: ruff check .
+
       - name: Load canonical schema and deterministic fixtures
         env:
           POSTGRES_CONTAINER_ID: ${{ job.services.postgres.id }}

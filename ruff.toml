@@ -1,0 +1,22 @@
+# Only the recurring bug classes are linted (CHORE-services-stability step 1).
+target-version = "py312"
+# CI checks shared_db out here for its canonical schema; it is linted in its own repo.
+extend-exclude = ["shared-db-schema"]
+
+[lint]
+select = [
+    "T201",    # print()
+    "S113",    # HTTP request without a timeout
+    "TID251",  # banned API: os.getenv / os.environ
+]
+
+[lint.flake8-tidy-imports.banned-api]
+"os.getenv".msg = "Read configuration through pydantic-settings (`settings.*`)."
+"os.environ".msg = "Read configuration through pydantic-settings (`settings.*`)."
+
+[lint.per-file-ignores]
+# The local SQS poller reports to the terminal.
+"worker/run_local.py" = ["T201"]
+# Command-line tools print; tests set environment variables.
+"scripts/**" = ["T201"]
+"tests/**" = ["TID251"]
